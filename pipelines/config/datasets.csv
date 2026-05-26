@@ -1,0 +1,3 @@
+environment,datasetName,workspaceId
+dev,Test_Report,your-dev-workspace-id-here
+prod,Test_Report,your-prod-workspace-id-here

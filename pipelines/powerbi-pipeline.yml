@@ -1,0 +1,118 @@
+# ============================================================
+#  powerbi-pipeline.yml  (main pipeline)
+#  Calls the reusable template: templates/powerbi-deploy.yml
+#
+#  Triggers : develop  --> Deploy to Dev workspace
+#             main     --> Deploy to Prod workspace (approval gate)
+# ============================================================
+#
+# ── Required Variable Groups ────────────────────────────────
+#  Variable Group : "powerbi-dev"
+#    DEV_APPLICATION_ID  – Service Principal App ID  (Dev)
+#    DEV_CLIENT_SECRET   – SP Client Secret          (Dev)  ← mark as secret
+#    TENANT_ID           – Azure AD Tenant ID
+#
+#  Variable Group : "powerbi-prod"
+#    PROD_APPLICATION_ID – Service Principal App ID  (Prod)
+#    PROD_CLIENT_SECRET  – SP Client Secret          (Prod) ← mark as secret
+#    TENANT_ID           – Azure AD Tenant ID
+#
+# ── Required ADO Environment ────────────────────────────────
+#  Create "PROD" in Pipelines > Environments
+#  Add an Approval check on it for the manual gate
+#
+# ── Config files ────────────────────────────────────────────
+#  pipelines/config/datasets.csv    – dataset names and workspace IDs
+#  pipelines/config/parameters.csv  – dataset parameters per environment
+#  Add rows to these files to onboard new datasets/parameters
+#  without modifying this pipeline file
+# ============================================================
+
+trigger:
+  branches:
+    include:
+      - develop
+      - main
+  paths:
+    include:
+      - powerbi/**
+      - pipelines/**
+
+pr: none
+
+pool:
+  vmImage: windows-latest
+
+stages:
+
+# ============================================================
+# STAGE 1 – Dev  (develop branch only)
+# ============================================================
+- stage: Deploy_Dev
+  displayName: "Deploy to Dev"
+  condition: eq(variables['Build.SourceBranch'], 'refs/heads/develop')
+  variables:
+    - group: powerbi-dev
+
+  jobs:
+  - job: DeployToDev
+    displayName: "Deploy .pbip to Dev workspace"
+    steps:
+
+    # Map the secret from variable group to the expected env var name
+    # Templates cannot directly receive secret variables — this is the ADO pattern
+    - pwsh: |
+        Write-Host "##vso[task.setvariable variable=DEPLOY_CLIENT_SECRET;issecret=true]$(DEV_CLIENT_SECRET)"
+      displayName: "Map secret variable"
+
+    # Call the reusable template — all environment-specific values passed as parameters
+    - template: templates/powerbi-deploy.yml
+      parameters:
+        applicationId:  "$(DEV_APPLICATION_ID)"
+        clientSecret:   "$(DEV_CLIENT_SECRET)"
+        tenantId:       "$(TENANT_ID)"
+        workspaceId:    "YOUR-DEV-WORKSPACE-ID"        # ← update this
+        workspaceName:  "Your Dev Workspace Name"      # ← update this
+        environment:    "dev"                          # filters datasets.csv & parameters.csv
+        sourcePath:     "$(Build.SourcesDirectory)/powerbi"
+        configPath:     "$(Build.SourcesDirectory)/pipelines/config"
+        authWaitSeconds: 30
+
+
+# ============================================================
+# STAGE 2 – Production  (main branch only)
+#           Pauses for manual approval via ADO Environment
+# ============================================================
+- stage: Deploy_Prod
+  displayName: "Deploy to Production"
+  condition: eq(variables['Build.SourceBranch'], 'refs/heads/main')
+  variables:
+    - group: powerbi-prod
+
+  jobs:
+  - deployment: DeployToProd
+    displayName: "Deploy .pbip to Production workspace"
+    environment: PROD   # Approval gate configured here in ADO
+
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+
+          # Map the secret from variable group to the expected env var name
+          - pwsh: |
+              Write-Host "##vso[task.setvariable variable=DEPLOY_CLIENT_SECRET;issecret=true]$(PROD_CLIENT_SECRET)"
+            displayName: "Map secret variable"
+
+          # Call the reusable template
+          - template: templates/powerbi-deploy.yml
+            parameters:
+              applicationId:  "$(PROD_APPLICATION_ID)"
+              clientSecret:   "$(PROD_CLIENT_SECRET)"
+              tenantId:       "$(TENANT_ID)"
+              workspaceId:    "YOUR-PROD-WORKSPACE-ID"       # ← update this
+              workspaceName:  "Your Prod Workspace Name"     # ← update this
+              environment:    "prod"                         # filters datasets.csv & parameters.csv
+              sourcePath:     "$(Build.SourcesDirectory)/powerbi"
+              configPath:     "$(Build.SourcesDirectory)/pipelines/config"
+              authWaitSeconds: 30

@@ -1,0 +1,253 @@
+# ============================================================
+#  templates/powerbi-deploy.yml
+#  Reusable deployment template for Power BI (.pbip format)
+#  Uses Microsoft FabricPS-PBIP module via Fabric REST API
+#
+#  Steps:
+#    1. Setup FabricPS-PBIP module
+#    2. Wait for SP auth token propagation
+#    3. Deploy .pbip items to workspace
+#    4. Generate REST API token
+#    5. Configure datasets from CSV (takeover + update parameters)
+# ============================================================
+
+parameters:
+
+  # ── Required ─────────────────────────────────────────────
+  - name: applicationId
+    type: string
+    displayName: "Service Principal App (Client) ID"
+
+  - name: clientSecret
+    type: string
+    displayName: "Service Principal Client Secret"
+
+  - name: tenantId
+    type: string
+    displayName: "Azure AD Tenant ID"
+
+  - name: workspaceId
+    type: string
+    displayName: "Power BI Workspace ID"
+
+  - name: workspaceName
+    type: string
+    displayName: "Power BI Workspace display name (for logs)"
+
+  - name: environment
+    type: string
+    displayName: "Environment name used to filter CSV config (dev or prod)"
+
+  # ── Optional ─────────────────────────────────────────────
+  - name: sourcePath
+    type: string
+    displayName: "Path to the powerbi folder in the repo"
+    default: "$(Build.SourcesDirectory)/powerbi"
+
+  - name: configPath
+    type: string
+    displayName: "Path to the pipelines/config folder in the repo"
+    default: "$(Build.SourcesDirectory)/pipelines/config"
+
+  - name: authWaitSeconds
+    type: number
+    displayName: "Seconds to wait after auth before deploying"
+    default: 30
+
+steps:
+
+# ── 1. Setup FabricPS-PBIP module ──────────────────────────
+- pwsh: |
+    Write-Host "##[section] Setting up FabricPS-PBIP module"
+
+    $workingFolder = "$(Agent.TempDirectory)\.ado"
+    New-Item -ItemType Directory -Path "$workingFolder\modules" -Force | Out-Null
+
+    Write-Host "  Downloading FabricPS-PBIP module..."
+    @(
+      "https://raw.githubusercontent.com/microsoft/Analysis-Services/master/pbidevmode/fabricps-pbip/FabricPS-PBIP.psm1",
+      "https://raw.githubusercontent.com/microsoft/Analysis-Services/master/pbidevmode/fabricps-pbip/FabricPS-PBIP.psd1"
+    ) | ForEach-Object {
+      Invoke-WebRequest -Uri $_ -OutFile "$workingFolder\modules\$(Split-Path $_ -Leaf)"
+    }
+
+    Write-Host "  Installing Az.Accounts module..."
+    if (-not (Get-Module Az.Accounts -ListAvailable)) {
+      Install-Module Az.Accounts -Scope CurrentUser -Force
+    }
+
+    Write-Host "  FabricPS-PBIP setup complete"
+  displayName: "Setup FabricPS-PBIP module"
+
+# ── 2. Wait for SP auth token propagation ──────────────────
+- pwsh: |
+    Write-Host "  Waiting ${{ parameters.authWaitSeconds }}s for SP token propagation..."
+    Start-Sleep -Seconds ${{ parameters.authWaitSeconds }}
+    Write-Host "  Proceeding with deployment"
+  displayName: "Wait for auth propagation"
+
+# ── 3. Deploy .pbip items to workspace ─────────────────────
+- pwsh: |
+    Write-Host "##[section] Deploying .pbip files to workspace: ${{ parameters.workspaceName }}"
+
+    $workingFolder = "$(Agent.TempDirectory)\.ado"
+    $sourcePath    = "${{ parameters.sourcePath }}"
+
+    Import-Module "$workingFolder\modules\FabricPS-PBIP" -Force
+
+    Write-Host "  Authenticating with Service Principal..."
+    Set-FabricAuthToken `
+      -servicePrincipalId     "${{ parameters.applicationId }}" `
+      -servicePrincipalSecret "$(DEPLOY_CLIENT_SECRET)" `
+      -tenantId               "${{ parameters.tenantId }}" `
+      -reset
+
+    Write-Host "  Scanning for .pbip items in: $sourcePath"
+    $items = Get-ChildItem -Path $sourcePath -Recurse |
+      Where-Object { $_.Extension -in @(".pbism", ".pbir") }
+
+    if ($items.Count -eq 0) {
+      Write-Host "##[warning] No .pbip items found — nothing to deploy."
+      exit 0
+    }
+
+    Write-Host "  Found $($items.Count) item(s) to deploy"
+
+    $result = Import-FabricItems `
+      -workspaceId "${{ parameters.workspaceId }}" `
+      -path        $sourcePath
+
+    Write-Host "  Deployment complete: $($result.Count) item(s) deployed to ${{ parameters.workspaceName }}"
+  displayName: "Deploy to ${{ parameters.workspaceName }}"
+  env:
+    DEPLOY_CLIENT_SECRET: $(DEPLOY_CLIENT_SECRET)
+
+# ── 4. Generate REST API token for dataset configuration ───
+- pwsh: |
+    Write-Host "##[section] Generating Power BI REST API token"
+
+    $body = @{
+      grant_type    = "client_credentials"
+      scope         = "https://analysis.windows.net/powerbi/api/.default"
+      client_id     = "${{ parameters.applicationId }}"
+      client_secret = "$(DEPLOY_CLIENT_SECRET)"
+    }
+
+    $response = Invoke-RestMethod -Method POST `
+      -Uri "https://login.microsoftonline.com/${{ parameters.tenantId }}/oauth2/v2.0/token" `
+      -Body $body
+
+    $token = $response.access_token
+
+    if (-not $token) {
+      Write-Error "##[error] Token generation failed"
+      exit 1
+    }
+
+    # Pass token to subsequent steps as a secret variable
+    Write-Host "##vso[task.setvariable variable=FABRIC_TOKEN;issecret=true]$token"
+    Write-Host "  Token generated successfully"
+  displayName: "Generate REST API token"
+  env:
+    DEPLOY_CLIENT_SECRET: $(DEPLOY_CLIENT_SECRET)
+
+# ── 5. Configure datasets from CSV ─────────────────────────
+# Reads datasets.csv and parameters.csv from pipelines/config/
+# For each dataset in the current environment:
+#   - Takes ownership of the dataset
+#   - Updates parameters defined in parameters.csv
+# Adding a new dataset or parameter = add a row to the CSV,
+# no pipeline changes needed.
+- pwsh: |
+    Write-Host "##[section] Configuring datasets for environment: ${{ parameters.environment }}"
+
+    $configPath   = "${{ parameters.configPath }}"
+    $datasetsFile = "$configPath\datasets.csv"
+    $paramsFile   = "$configPath\parameters.csv"
+    $environment  = "${{ parameters.environment }}"
+
+    # ── Validate CSV files exist ──────────────────────────
+    if (-not (Test-Path $datasetsFile)) {
+      Write-Host "##[warning] datasets.csv not found at $datasetsFile — skipping dataset configuration"
+      exit 0
+    }
+    if (-not (Test-Path $paramsFile)) {
+      Write-Host "##[warning] parameters.csv not found at $paramsFile — skipping parameter updates"
+      exit 0
+    }
+
+    # ── Load CSVs ─────────────────────────────────────────
+    $allDatasets   = Import-Csv $datasetsFile
+    $allParameters = Import-Csv $paramsFile
+
+    # ── Filter rows for current environment ───────────────
+    $envDatasets = $allDatasets | Where-Object { $_.environment -eq $environment }
+
+    if ($envDatasets.Count -eq 0) {
+      Write-Host "##[warning] No datasets found in CSV for environment [$environment] — skipping"
+      exit 0
+    }
+
+    Write-Host "  Found $($envDatasets.Count) dataset(s) to configure"
+
+    $headers = @{
+      Authorization  = "Bearer $(FABRIC_TOKEN)"
+      "Content-Type" = "application/json"
+    }
+
+    # ── Loop through each dataset ─────────────────────────
+    foreach ($ds in $envDatasets) {
+      $workspaceId = $ds.workspaceId
+      $datasetName = $ds.datasetName
+
+      Write-Host ""
+      Write-Host "  ── Processing: $datasetName"
+
+      # ── Get Dataset ID ─────────────────────────────────
+      $datasetsUrl = "https://api.powerbi.com/v1.0/myorg/groups/$workspaceId/datasets"
+      $datasets    = Invoke-RestMethod -Uri $datasetsUrl -Headers $headers -Method GET
+      $dataset     = $datasets.value | Where-Object { $_.name -eq $datasetName }
+
+      if (-not $dataset) {
+        Write-Host "  ##[warning] Dataset '$datasetName' not found in workspace — skipping"
+        continue
+      }
+
+      $datasetId = $dataset.id
+      Write-Host "  Dataset ID: $datasetId"
+
+      # ── Take Ownership ─────────────────────────────────
+      Write-Host "  Taking ownership..."
+      $takeOverUrl = "https://api.powerbi.com/v1.0/myorg/groups/$workspaceId/datasets/$datasetId/Default.TakeOver"
+      Invoke-RestMethod -Uri $takeOverUrl -Headers $headers -Method POST
+      Write-Host "  Ownership taken"
+
+      # ── Build parameter list from CSV ──────────────────
+      $envParams = $allParameters | Where-Object {
+        $_.environment -eq $environment -and $_.datasetName -eq $datasetName
+      }
+
+      if ($envParams.Count -eq 0) {
+        Write-Host "  ##[warning] No parameters found in CSV for '$datasetName' — skipping parameter update"
+        continue
+      }
+
+      Write-Host "  Updating $($envParams.Count) parameter(s)..."
+
+      $updateDetails = $envParams | ForEach-Object {
+        @{ name = $_.paramName; newValue = $_.paramValue }
+      }
+
+      $body = @{ updateDetails = $updateDetails } | ConvertTo-Json -Depth 5
+
+      $updateUrl = "https://api.powerbi.com/v1.0/myorg/groups/$workspaceId/datasets/$datasetId/Default.UpdateParameters"
+      Invoke-RestMethod -Uri $updateUrl -Headers $headers -Method POST -Body $body
+
+      Write-Host "  Parameters updated for: $datasetName"
+    }
+
+    Write-Host ""
+    Write-Host "  All datasets configured successfully"
+  displayName: "Configure datasets from CSV"
+  env:
+    FABRIC_TOKEN: $(FABRIC_TOKEN)
