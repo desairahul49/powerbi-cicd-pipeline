@@ -1,3 +1,5 @@
-environment,datasetName,workspaceId
-dev,Test_Report,your-dev-workspace-id-here
-prod,Test_Report,your-prod-workspace-id-here
+environment,datasetName,workspaceId,connectionId,connectivityType
+dev,My Sales Report Dataset,your-dev-workspace-id,your-databricks-connection-id,ShareableCloud
+dev,My Holistic Overview Dataset,your-dev-workspace-id,your-databricks-connection-id,ShareableCloud
+prod,My Sales Report Dataset,your-prod-workspace-id,your-databricks-connection-id,ShareableCloud
+prod,My Holistic Overview Dataset,your-prod-workspace-id,your-databricks-connection-id,ShareableCloud
