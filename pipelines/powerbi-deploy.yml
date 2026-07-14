@@ -244,6 +244,31 @@ steps:
       Invoke-RestMethod -Uri $updateUrl -Headers $headers -Method POST -Body $body
 
       Write-Host "  Parameters updated for: $datasetName"
+
+      # ── Bind Connection ────────────────────────────────
+      # connectionId and connectivityType come from datasets.csv
+      # semanticModelId is the same GUID as datasetId (Fabric API = Power BI API)
+      $connectionId      = $ds.connectionId
+      $connectivityType  = $ds.connectivityType
+
+      if (-not $connectionId) {
+        Write-Host "  ##[warning] No connectionId in datasets.csv for '$datasetName' — skipping bind"
+        continue
+      }
+
+      Write-Host "  Binding semantic model to connection: $connectionId"
+
+      $bindUrl  = "https://api.fabric.microsoft.com/v1/workspaces/$workspaceId/semanticModels/$datasetId/bindConnection"
+      $bindBody = @{
+        connectionBinding = @{
+          id               = $connectionId
+          connectivityType = $connectivityType
+        }
+      } | ConvertTo-Json -Depth 5
+
+      Invoke-RestMethod -Uri $bindUrl -Headers $headers -Method POST -Body $bindBody
+
+      Write-Host "  Connection bound successfully for: $datasetName"
     }
 
     Write-Host ""
